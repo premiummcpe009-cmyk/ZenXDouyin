@@ -1,0 +1,124 @@
+name: Build APK
+
+on:
+  push:
+    branches: [main, master]
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      zip_name:
+        description: 'Nama file zip proyek (kosongkan = otomatis pilih zip terbaru)'
+        required: false
+        default: ''
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      # Jika di root repo ada settings.gradle(.kts) -> dipakai langsung.
+      # Jika tidak, cari file .zip di repo, ekstrak, lalu cari folder project di dalamnya.
+      - name: Siapkan sumber (deteksi & ekstrak zip)
+        env:
+          ZIP_INPUT: ${{ github.event.inputs.zip_name }}
+        run: |
+          set -e
+          if [ -f settings.gradle.kts ] || [ -f settings.gradle ]; then
+            ROOT="$PWD"
+            echo "Project Gradle ditemukan di root repo."
+          else
+            ZIP=""
+            if [ -n "$ZIP_INPUT" ] && [ -f "$ZIP_INPUT" ]; then
+              ZIP="$ZIP_INPUT"
+            else
+              BEST=0
+              while IFS= read -r -d '' f; do
+                T=$(git log -1 --format=%ct -- "$f" 2>/dev/null || echo 0)
+                if [ -z "$T" ]; then T=0; fi
+                if [ -z "$ZIP" ] || [ "$T" -gt "$BEST" ]; then
+                  ZIP="$f"
+                  BEST="$T"
+                fi
+              done < <(find . -type f -iname '*.zip' -not -path './.git/*' -not -path './_src/*' -print0)
+            fi
+            if [ -z "$ZIP" ]; then
+              echo "::error::Tidak ada file .zip di repo. Upload zip proyek ke root repo lalu jalankan ulang."
+              exit 1
+            fi
+            echo "Memakai zip: $ZIP"
+            mkdir -p _src
+            unzip -q -o "$ZIP" -d _src
+            SETTINGS=$(find _src -maxdepth 4 \( -name settings.gradle.kts -o -name settings.gradle \) -not -path '*/__MACOSX/*' | head -n 1)
+            if [ -z "$SETTINGS" ]; then
+              echo "::error::settings.gradle(.kts) tidak ditemukan di dalam zip."
+              exit 1
+            fi
+            ROOT="$(cd "$(dirname "$SETTINGS")" && pwd)"
+          fi
+          echo "Root project: $ROOT"
+          echo "ROOT=$ROOT" >> "$GITHUB_ENV"
+
+      - name: Setup JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      # Gradle terpasang langsung (tanpa gradle-wrapper.jar), jadi tidak perlu ./gradlew
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.10.2'
+
+      # Opsional: tanda tangan rilis sendiri lewat GitHub Secrets
+      #   KEYSTORE_BASE64, KEYSTORE_PASSWORD, KEY_ALIAS, KEY_PASSWORD
+      - name: Decode keystore (opsional)
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+        run: |
+          if [ -n "$KEYSTORE_BASE64" ]; then
+            echo "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/release.jks"
+            echo "KEYSTORE_PATH=$RUNNER_TEMP/release.jks" >> "$GITHUB_ENV"
+            echo "Keystore rilis ditemukan."
+          else
+            echo "Tidak ada keystore, release ditandatangani dengan debug key."
+          fi
+
+      - name: Build debug & release APK
+        env:
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          cd "$ROOT"
+          gradle --stacktrace assembleDebug assembleRelease
+          mkdir -p "$GITHUB_WORKSPACE/dist"
+          cp app/build/outputs/apk/debug/*.apk "$GITHUB_WORKSPACE/dist/ZenGlass-debug.apk"
+          cp app/build/outputs/apk/release/*.apk "$GITHUB_WORKSPACE/dist/ZenGlass-release.apk"
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: ZenGlass-apk
+          path: dist/*.apk
+          if-no-files-found: error
+
+      - name: Publish GitHub Release (tag v*)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*.apk
+          
